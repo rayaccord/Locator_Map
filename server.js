@@ -6,18 +6,20 @@ const session = require('express-session');
 const helmet = require('helmet');
 const cors = require('cors');
 const bcrypt = require('bcryptjs');
-const SQLiteStoreFactory = require('connect-sqlite3');
+
+
 const { getDb } = require('./src/db');
 const { geocodeAddress, reverseGeocode } = require('./src/geocode');
 const fs = require('fs');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const HOST = process.env.HOST || '127.0.0.1';
+const HOST = '0.0.0.0';
 const COOKIE_SECURE = process.env.COOKIE_SECURE === 'true';
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || 'http://localhost:3001';
 
-const SQLiteStore = SQLiteStoreFactory(session);
+
+
 const sessionDir = path.join(__dirname, 'data');
 
 if (!fs.existsSync(sessionDir)) {
@@ -31,22 +33,31 @@ app.use(
 );
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+app.use((req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
 app.use(
   cors({
     origin: FRONTEND_ORIGIN.split(',').map((item) => item.trim()),
     credentials: true
   })
 );
+
+app.set('trust proxy', 1);
+
 app.use(
   session({
-    store: new SQLiteStore({ db: 'sessions.db', dir: path.join(__dirname, 'data') }),
     secret: process.env.SESSION_SECRET || 'replace-this-in-production',
     resave: false,
     saveUninitialized: false,
+    rolling: true,
+    proxy: COOKIE_SECURE,
+
     cookie: {
       httpOnly: true,
-      sameSite: 'lax',
       secure: COOKIE_SECURE,
+      sameSite: COOKIE_SECURE ? 'none' : 'lax',
       maxAge: 1000 * 60 * 60 * 8
     }
   })
@@ -66,6 +77,9 @@ function normalizeLocationPayload(payload) {
     store_name: String(payload.store_name || '').trim(),
     category: String(payload.category || '').trim(),
     address: String(payload.address || '').trim(),
+    state: String(payload.state || '').trim(),
+    zone: String(payload.zone || '').trim(),
+    lga: String(payload.lga || '').trim(),
     latitude:
       payload.latitude === undefined || payload.latitude === null || payload.latitude === ''
         ? null
@@ -79,6 +93,48 @@ function normalizeLocationPayload(payload) {
     google_maps_link: String(payload.google_maps_link || '').trim() || null,
     status: payload.status === 'inactive' ? 'inactive' : 'active'
   };
+}
+
+async function validateLocationGeography(db, location) {
+  if (!location.state && !location.zone && !location.lga) {
+    return null;
+  }
+
+  if (!location.state) {
+    return 'State is required when assigning a zone or LGA';
+  }
+
+  if (!location.zone) {
+    return 'Zone is required when assigning an LGA';
+  }
+
+  const zone = await db.get(
+    `SELECT id, state, name
+     FROM zones
+     WHERE LOWER(state) = LOWER(?)
+     AND LOWER(name) = LOWER(?)`,
+    [location.state, location.zone]
+  );
+
+  if (!zone) {
+    return 'Selected zone does not belong to the selected state';
+  }
+
+  if (location.lga) {
+    const lga = await db.get(
+      `SELECT id, name
+       FROM lgas
+       WHERE zone_id = ?
+       AND LOWER(name) = LOWER(?)`,
+      [zone.id, location.lga]
+    );
+
+    if (!lga) {
+      return 'Selected LGA does not belong to the selected zone';
+    }
+  }
+
+  return null;
 }
 
 function validateRequired(location) {
@@ -146,6 +202,9 @@ app.get('/api/locations', async (req, res) => {
     const postal = String(req.query.postal || '').trim().toLowerCase();
     const city = String(req.query.city || '').trim().toLowerCase();
     const category = String(req.query.category || '').trim();
+    const state = String(req.query.state || '').trim();
+const zone = String(req.query.zone || '').trim();
+const lga = String(req.query.lga || '').trim();
     const radiusKm = req.query.radius ? Number(req.query.radius) : null;
     const centerLat = req.query.lat ? Number(req.query.lat) : null;
     const centerLng = req.query.lng ? Number(req.query.lng) : null;
@@ -172,7 +231,42 @@ app.get('/api/locations', async (req, res) => {
       params.push(`%${city}%`);
     }
 
-    if (category && category !== 'all') {
+
+if (state) {
+  sql += ' AND LOWER(state) = LOWER(?)';
+  params.push(state);
+}
+
+if (zone) {
+  sql += ' AND LOWER(zone) = LOWER(?)';
+  params.push(zone);
+}
+
+/*
+ * LGA is customer geography inside a delivery zone.
+ *
+ * Restaurants are assigned to the zone, not restricted
+ * to the customer's exact LGA.
+ *
+ * Therefore, when a customer selects an LGA, we do NOT
+ * filter restaurants by locations.lga.
+ *
+ * Example:
+ *
+ * AFRICA KITCHEN AND FOOD
+ * ├── Agege
+ * ├── Akoka
+ * └── Alimosho
+ *
+ * Customer in Agege
+ *        ↓
+ * AFRICA KITCHEN AND FOOD
+ *        ↓
+ * return restaurants assigned to that zone
+ */
+
+if (category && category !== 'all') {
+      
       sql += ' AND category = ?';
       params.push(category);
     }
@@ -213,8 +307,12 @@ app.get('/api/locations', async (req, res) => {
     }
 
     res.json({ data: locations });
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to fetch locations' });
+    } catch (error) {
+    console.error('FAILED TO FETCH LOCATIONS:', error);
+
+    res.status(500).json({
+      error: error.message || 'Failed to fetch locations'
+    });
   }
 });
 
@@ -278,10 +376,19 @@ app.post('/api/admin/login', async (req, res) => {
     const valid = await bcrypt.compare(password, admin.password_hash);
     if (!valid) return res.status(401).json({ error: 'Invalid credentials' });
 
-    req.session.adminId = admin.id;
-    req.session.adminUsername = admin.username;
+   req.session.adminId = admin.id;
+req.session.adminUsername = admin.username;
 
-    res.json({ ok: true, username: admin.username });
+req.session.save((err) => {
+  if (err) {
+    return res.status(500).json({ error: 'Session save failed' });
+  }
+
+  res.json({
+    ok: true,
+    username: admin.username
+  });
+});
   } catch (error) {
     res.status(500).json({ error: 'Login failed' });
   }
@@ -301,6 +408,620 @@ app.get('/api/admin/session', (req, res) => {
   res.json({ authenticated: true, username: req.session.adminUsername });
 });
 
+app.get('/api/zones', async (req, res) => {
+  try {
+    const state = String(req.query.state || '').trim();
+
+    const db = await getDb();
+
+    let zones;
+
+    if (state) {
+      zones = await db.all(
+        `SELECT
+           z.id,
+           z.state,
+           z.name,
+           COALESCE(
+             JSON_AGG(
+               JSON_BUILD_OBJECT(
+  'id', l.id,
+  'name', l.name,
+  'zone_id', l.zone_id,
+  'latitude', l.latitude,
+  'longitude', l.longitude
+)
+               ORDER BY l.name ASC
+             ) FILTER (WHERE l.id IS NOT NULL),
+             '[]'
+           ) AS lgas
+         FROM zones z
+         LEFT JOIN lgas l
+           ON l.zone_id = z.id
+         WHERE z.state = ?
+         GROUP BY z.id
+         ORDER BY z.name ASC`,
+        [state]
+      );
+    } else {
+      zones = await db.all(
+        `SELECT
+           z.id,
+           z.state,
+           z.name,
+           COALESCE(
+             JSON_AGG(
+               JSON_BUILD_OBJECT(
+                 'id', l.id,
+                 'name', l.name,
+                 'zone_id', l.zone_id
+               )
+               ORDER BY l.name ASC
+             ) FILTER (WHERE l.id IS NOT NULL),
+             '[]'
+           ) AS lgas
+         FROM zones z
+         LEFT JOIN lgas l
+           ON l.zone_id = z.id
+         GROUP BY z.id
+         ORDER BY z.state ASC, z.name ASC`
+      );
+    }
+
+    res.json({
+      data: zones
+    });
+  } catch (error) {
+    console.error('Failed to fetch public zones:', error);
+
+    res.status(500).json({
+      error: 'Failed to fetch zones'
+    });
+  }
+});
+
+
+app.get('/api/admin/zones', requireAdmin, async (req, res) => {
+  try {
+    const db = await getDb();
+
+    // Get all zones first.
+    const zones = await db.all(`
+      SELECT
+        id,
+        state,
+        name,
+        created_at,
+        updated_at
+      FROM zones
+      ORDER BY state ASC, name ASC
+    `);
+
+    // Get all LGAs separately.
+    const lgas = await db.all(`
+  SELECT
+    id,
+    zone_id,
+    name,
+    latitude,
+    longitude,
+    created_at,
+    updated_at
+  FROM lgas
+  ORDER BY name ASC
+`);
+
+    // Attach each LGA to its zone.
+    const zonesWithLgas = zones.map((zone) => ({
+      ...zone,
+      lgas: lgas.filter(
+        (lga) => Number(lga.zone_id) === Number(zone.id)
+      )
+    }));
+
+    console.log(
+      'ADMIN ZONES:',
+      JSON.stringify(zonesWithLgas, null, 2)
+    );
+
+    res.json({
+      data: zonesWithLgas
+    });
+  } catch (error) {
+    console.error('Failed to fetch zones:', error);
+
+    res.status(500).json({
+      error: error.message || 'Failed to fetch zones'
+    });
+  }
+});
+
+
+app.post('/api/admin/zones', requireAdmin, async (req, res) => {
+  try {
+    const state = String(req.body.state || '').trim();
+    const name = String(req.body.name || '').trim();
+
+    if (!state) {
+      return res.status(400).json({
+        error: 'State is required'
+      });
+    }
+
+    if (!name) {
+      return res.status(400).json({
+        error: 'Zone name is required'
+      });
+    }
+
+    const db = await getDb();
+
+    const result = await db.run(
+      `INSERT INTO zones
+       (state, name)
+       VALUES (?, ?)`,
+      [state, name]
+    );
+
+    const zone = await db.get(
+      `SELECT * FROM zones WHERE id = ?`,
+      [result.lastID]
+    );
+
+    res.status(201).json({
+      data: {
+        ...zone,
+        lgas: []
+      }
+    });
+} catch (error) {
+  console.error('Failed to create zone:', error);
+
+  if (error.code === '23505') {
+    return res.status(409).json({
+      error: 'A zone with this name already exists for this state.'
+    });
+  }
+
+  res.status(400).json({
+    error: error.message || 'Failed to create zone'
+  });
+}});
+
+app.put('/api/admin/zones/:id', requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+
+    if (Number.isNaN(id)) {
+      return res.status(400).json({
+        error: 'Invalid zone id'
+      });
+    }
+
+    const state = String(req.body.state || '').trim();
+    const name = String(req.body.name || '').trim();
+
+    if (!state) {
+      return res.status(400).json({
+        error: 'State is required'
+      });
+    }
+
+    if (!name) {
+      return res.status(400).json({
+        error: 'Zone name is required'
+      });
+    }
+
+    const db = await getDb();
+
+    const existing = await db.get(
+      `SELECT * FROM zones WHERE id = ?`,
+      [id]
+    );
+
+    if (!existing) {
+      return res.status(404).json({
+        error: 'Zone not found'
+      });
+    }
+
+    await db.run(
+      `UPDATE zones
+       SET state = ?,
+           name = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [state, name, id]
+    );
+
+    // Keep existing locations synchronized with the renamed zone.
+    await db.run(
+      `UPDATE locations
+       SET state = ?,
+           zone = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE state = ?
+       AND zone = ?`,
+      [
+        state,
+        name,
+        existing.state,
+        existing.name
+      ]
+    );
+
+    const updated = await db.get(
+      `SELECT * FROM zones WHERE id = ?`,
+      [id]
+    );
+
+    const lgas = await db.all(
+      `SELECT *
+       FROM lgas
+       WHERE zone_id = ?
+       ORDER BY name ASC`,
+      [id]
+    );
+
+    res.json({
+      data: {
+        ...updated,
+        lgas
+      }
+    });
+  } catch (error) {
+    console.error('Failed to update zone:', error);
+
+    if (error.code === '23505') {
+      return res.status(409).json({
+        error: 'This zone already exists for this state'
+      });
+    }
+
+    res.status(400).json({
+      error: error.message || 'Failed to update zone'
+    });
+  }
+});
+
+app.delete('/api/admin/zones/:id', requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+
+    if (Number.isNaN(id)) {
+      return res.status(400).json({
+        error: 'Invalid zone id'
+      });
+    }
+
+    const db = await getDb();
+
+    const zone = await db.get(
+      `SELECT * FROM zones WHERE id = ?`,
+      [id]
+    );
+
+    if (!zone) {
+      return res.status(404).json({
+        error: 'Zone not found'
+      });
+    }
+
+    const assignedLocation = await db.get(
+      `SELECT id
+       FROM locations
+       WHERE deleted_at IS NULL
+       AND state = ?
+       AND zone = ?
+       LIMIT 1`,
+      [zone.state, zone.name]
+    );
+
+    if (assignedLocation) {
+      return res.status(409).json({
+        error: 'This zone cannot be deleted because locations are assigned to it'
+      });
+    }
+
+    await db.run(
+      `DELETE FROM zones WHERE id = ?`,
+      [id]
+    );
+
+    res.json({
+      ok: true
+    });
+  } catch (error) {
+    console.error('Failed to delete zone:', error);
+
+    res.status(500).json({
+      error: 'Failed to delete zone'
+    });
+  }
+});
+
+app.post('/api/admin/zones/:id/lgas', requireAdmin, async (req, res) => {
+  try {
+    const zoneId = Number(req.params.id);
+const name = String(req.body.name || '').trim();
+
+const latitude =
+  req.body.latitude === undefined ||
+  req.body.latitude === null ||
+  req.body.latitude === ''
+    ? null
+    : Number(req.body.latitude);
+
+const longitude =
+  req.body.longitude === undefined ||
+  req.body.longitude === null ||
+  req.body.longitude === ''
+    ? null
+    : Number(req.body.longitude);
+
+    if (Number.isNaN(zoneId)) {
+      return res.status(400).json({
+        error: 'Invalid zone id'
+      });
+    }
+
+    if (!name) {
+      return res.status(400).json({
+        error: 'LGA name is required'
+      });
+    }
+
+    if (latitude !== null && Number.isNaN(latitude)) {
+  return res.status(400).json({
+    error: 'latitude must be numeric'
+  });
+}
+
+if (longitude !== null && Number.isNaN(longitude)) {
+  return res.status(400).json({
+    error: 'longitude must be numeric'
+  });
+}
+
+    const db = await getDb();
+
+    const zone = await db.get(
+      `SELECT * FROM zones WHERE id = ?`,
+      [zoneId]
+    );
+
+    if (!zone) {
+      return res.status(404).json({
+        error: 'Zone not found'
+      });
+    }
+
+    const result = await db.run(
+  `INSERT INTO lgas
+   (zone_id, name, latitude, longitude)
+   VALUES (?, ?, ?, ?)`,
+  [
+    zoneId,
+    name,
+    latitude,
+    longitude
+  ]
+);
+
+    console.log('LGA CREATED:', {
+  id: result.lastID,
+  zoneId,
+  name
+});
+
+    const lga = await db.get(
+      `SELECT * FROM lgas WHERE id = ?`,
+      [result.lastID]
+    );
+
+    res.status(201).json({
+      data: lga
+    });
+  } catch (error) {
+    console.error('Failed to create LGA:', error);
+
+    if (error.code === '23505') {
+      return res.status(409).json({
+        error: 'This LGA already exists in this zone'
+      });
+    }
+
+    res.status(400).json({
+      error: error.message || 'Failed to create LGA'
+    });
+  }
+});
+
+app.put('/api/admin/lgas/:id', requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+const name = String(req.body.name || '').trim();
+
+const latitude =
+  req.body.latitude === undefined ||
+  req.body.latitude === null ||
+  req.body.latitude === ''
+    ? null
+    : Number(req.body.latitude);
+
+const longitude =
+  req.body.longitude === undefined ||
+  req.body.longitude === null ||
+  req.body.longitude === ''
+    ? null
+    : Number(req.body.longitude);
+
+    if (Number.isNaN(id)) {
+      return res.status(400).json({
+        error: 'Invalid LGA id'
+      });
+    }
+
+    if (!name) {
+      return res.status(400).json({
+        error: 'LGA name is required'
+      });
+    }
+    if (latitude !== null && Number.isNaN(latitude)) {
+  return res.status(400).json({
+    error: 'latitude must be numeric'
+  });
+}
+
+if (longitude !== null && Number.isNaN(longitude)) {
+  return res.status(400).json({
+    error: 'longitude must be numeric'
+  });
+}
+
+    const db = await getDb();
+
+    const existing = await db.get(
+      `SELECT
+         l.*,
+         z.state,
+         z.name AS zone_name
+       FROM lgas l
+       INNER JOIN zones z ON z.id = l.zone_id
+       WHERE l.id = ?`,
+      [id]
+    );
+
+    if (!existing) {
+      return res.status(404).json({
+        error: 'LGA not found'
+      });
+    }
+
+await db.run(
+  `UPDATE lgas
+   SET name = ?,
+       latitude = ?,
+       longitude = ?,
+       updated_at = CURRENT_TIMESTAMP
+   WHERE id = ?`,
+  [
+    name,
+    latitude,
+    longitude,
+    id
+  ]
+);
+
+    // Keep locations synchronized with the renamed LGA.
+    await db.run(
+      `UPDATE locations
+       SET lga = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE state = ?
+       AND zone = ?
+       AND lga = ?`,
+      [
+        name,
+        existing.state,
+        existing.zone_name,
+        existing.name
+      ]
+    );
+
+    const updated = await db.get(
+      `SELECT * FROM lgas WHERE id = ?`,
+      [id]
+    );
+
+    res.json({
+      data: updated
+    });
+  } catch (error) {
+    console.error('Failed to update LGA:', error);
+
+    if (error.code === '23505') {
+      return res.status(409).json({
+        error: 'This LGA already exists in this zone'
+      });
+    }
+
+    res.status(400).json({
+      error: error.message || 'Failed to update LGA'
+    });
+  }
+});
+
+app.delete('/api/admin/lgas/:id', requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+
+    if (Number.isNaN(id)) {
+      return res.status(400).json({
+        error: 'Invalid LGA id'
+      });
+    }
+
+    const db = await getDb();
+
+    const existing = await db.get(
+      `SELECT
+         l.*,
+         z.state,
+         z.name AS zone_name
+       FROM lgas l
+       INNER JOIN zones z ON z.id = l.zone_id
+       WHERE l.id = ?`,
+      [id]
+    );
+
+    if (!existing) {
+      return res.status(404).json({
+        error: 'LGA not found'
+      });
+    }
+
+    const assignedLocation = await db.get(
+      `SELECT id
+       FROM locations
+       WHERE deleted_at IS NULL
+       AND state = ?
+       AND zone = ?
+       AND lga = ?
+       LIMIT 1`,
+      [
+        existing.state,
+        existing.zone_name,
+        existing.name
+      ]
+    );
+
+    if (assignedLocation) {
+      return res.status(409).json({
+        error: 'This LGA cannot be deleted because locations are assigned to it'
+      });
+    }
+
+    await db.run(
+      `DELETE FROM lgas WHERE id = ?`,
+      [id]
+    );
+
+    res.json({
+      ok: true
+    });
+  } catch (error) {
+    console.error('Failed to delete LGA:', error);
+
+    res.status(500).json({
+      error: 'Failed to delete LGA'
+    });
+  }
+});
+
+
+
 app.get('/api/admin/locations', requireAdmin, async (req, res) => {
   try {
     const db = await getDb();
@@ -319,28 +1040,38 @@ app.get('/api/admin/locations', requireAdmin, async (req, res) => {
 
 app.post('/api/admin/locations', requireAdmin, async (req, res) => {
   try {
+    console.log('SAVE REQUEST BODY:', req.body);
+console.log('SESSION:', req.session);
+
     let location = normalizeLocationPayload(req.body);
-    const validationError = validateRequired(location);
-    if (validationError) return res.status(400).json({ error: validationError });
+const validationError = validateRequired(location);
 
-    location = await enrichLocationFromGeo(location);
+if (validationError) {
+  return res.status(400).json({ error: validationError });
+}
 
-    const db = await getDb();
+// TEMP DISABLED
+// location = await enrichLocationFromGeo(location);
+
+const db = await getDb();
     const result = await db.run(
-      `INSERT INTO locations
-      (store_name, category, address, latitude, longitude, opening_hours, contact, google_maps_link, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+`INSERT INTO locations
+      (store_name, category, address, state, zone, lga, latitude, longitude, opening_hours, contact, google_maps_link, status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        location.store_name,
-        location.category,
-        location.address,
-        location.latitude,
-        location.longitude,
-        location.opening_hours,
-        location.contact,
-        location.google_maps_link,
-        location.status
-      ]
+  location.store_name,
+  location.category,
+  location.address,
+  location.state,
+  location.zone,
+  location.lga,
+  location.latitude,
+  location.longitude,
+  location.opening_hours,
+  location.contact,
+  location.google_maps_link,
+  location.status
+]
     );
 
     const created = await db.get('SELECT * FROM locations WHERE id = ?', [result.lastID]);
@@ -356,10 +1087,18 @@ app.put('/api/admin/locations/:id', requireAdmin, async (req, res) => {
     if (Number.isNaN(id)) return res.status(400).json({ error: 'Invalid id' });
 
     let location = normalizeLocationPayload(req.body);
-    const validationError = validateRequired(location);
-    if (validationError) return res.status(400).json({ error: validationError });
 
-    location = await enrichLocationFromGeo(location);
+const validationError = validateRequired(location);
+
+if (validationError) {
+  return res.status(400).json({
+    error: validationError
+  });
+}
+
+// TEMP DISABLED
+// location = await enrichLocationFromGeo(location);
+
 
     const db = await getDb();
     const existing = await db.get('SELECT id FROM locations WHERE id = ? AND deleted_at IS NULL', [id]);
@@ -368,10 +1107,13 @@ app.put('/api/admin/locations/:id', requireAdmin, async (req, res) => {
     await db.run(
       `UPDATE locations SET
         store_name = ?,
-        category = ?,
-        address = ?,
-        latitude = ?,
-        longitude = ?,
+category = ?,
+address = ?,
+state = ?,
+zone = ?,
+lga = ?,
+latitude = ?,
+longitude = ?,
         opening_hours = ?,
         contact = ?,
         google_maps_link = ?,
@@ -379,17 +1121,20 @@ app.put('/api/admin/locations/:id', requireAdmin, async (req, res) => {
         updated_at = CURRENT_TIMESTAMP
       WHERE id = ?`,
       [
-        location.store_name,
-        location.category,
-        location.address,
-        location.latitude,
-        location.longitude,
-        location.opening_hours,
-        location.contact,
-        location.google_maps_link,
-        location.status,
-        id
-      ]
+  location.store_name,
+  location.category,
+  location.address,
+  location.state,
+  location.zone,
+  location.lga,
+  location.latitude,
+  location.longitude,
+  location.opening_hours,
+  location.contact,
+  location.google_maps_link,
+  location.status,
+  id
+]
     );
 
     const updated = await db.get('SELECT * FROM locations WHERE id = ?', [id]);

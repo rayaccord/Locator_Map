@@ -52,20 +52,23 @@ async function initSchema(pool) {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )`,
     `CREATE TABLE IF NOT EXISTS locations (
-      id SERIAL PRIMARY KEY,
-      store_name TEXT NOT NULL,
-      category TEXT NOT NULL,
-      address TEXT NOT NULL,
-      latitude DOUBLE PRECISION NOT NULL,
-      longitude DOUBLE PRECISION NOT NULL,
-      opening_hours TEXT NOT NULL,
-      contact TEXT,
-      google_maps_link TEXT,
-      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'inactive')),
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      deleted_at TIMESTAMPTZ
-    )`,
+  id SERIAL PRIMARY KEY,
+  store_name TEXT NOT NULL,
+  category TEXT NOT NULL,
+  address TEXT NOT NULL,
+  state TEXT,
+  zone TEXT,
+  lga TEXT,
+  latitude DOUBLE PRECISION NOT NULL,
+  longitude DOUBLE PRECISION NOT NULL,
+  opening_hours TEXT NOT NULL,
+  contact TEXT,
+  google_maps_link TEXT,
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'inactive')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  deleted_at TIMESTAMPTZ
+)`,
     `CREATE TABLE IF NOT EXISTS filter_applications (
       id SERIAL PRIMARY KEY,
       query TEXT,
@@ -81,12 +84,54 @@ async function initSchema(pool) {
     'CREATE INDEX IF NOT EXISTS idx_locations_city_search ON locations(address)',
     'CREATE INDEX IF NOT EXISTS idx_locations_store_name ON locations(store_name)',
     'CREATE INDEX IF NOT EXISTS idx_locations_category ON locations(category)',
-    'CREATE INDEX IF NOT EXISTS idx_filter_applications_created_at ON filter_applications(created_at)'
+'CREATE INDEX IF NOT EXISTS idx_locations_state ON locations(state)',
+'CREATE INDEX IF NOT EXISTS idx_locations_zone ON locations(zone)',
+'CREATE INDEX IF NOT EXISTS idx_locations_lga ON locations(lga)',
+'CREATE INDEX IF NOT EXISTS idx_filter_applications_created_at ON filter_applications(created_at)',
+
+`CREATE TABLE IF NOT EXISTS zones (
+  id SERIAL PRIMARY KEY,
+  state TEXT NOT NULL,
+  name TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE(state, name)
+)`,
+
+`CREATE TABLE IF NOT EXISTS lgas (
+  id SERIAL PRIMARY KEY,
+  zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  latitude DOUBLE PRECISION,
+  longitude DOUBLE PRECISION,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE(zone_id, name)
+)`,
+
+'CREATE INDEX IF NOT EXISTS idx_zones_state ON zones(state)',
+
+'CREATE INDEX IF NOT EXISTS idx_lgas_zone_id ON lgas(zone_id)',
+
   ];
 
   for (const statement of statements) {
-    await pool.query(statement);
-  }
+  await pool.query(statement);
+}
+
+// Add zone-management fields to existing installations.
+// IF NOT EXISTS makes this safe to run every time the server starts.
+await pool.query(`
+  ALTER TABLE locations
+  ADD COLUMN IF NOT EXISTS state TEXT,
+  ADD COLUMN IF NOT EXISTS zone TEXT,
+  ADD COLUMN IF NOT EXISTS lga TEXT
+`);
+await pool.query(`
+  ALTER TABLE lgas
+  ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION,
+  ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION
+`);
 }
 
 async function ensureDefaultAdmin(database) {
